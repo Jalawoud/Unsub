@@ -1,6 +1,8 @@
 //! The audio system the engine plays through, behind a trait so the engine can be exercised
 //! without a sound device.
 
+use std::sync::{Arc, Mutex, PoisonError};
+
 use cpal::traits::{DeviceTrait, HostTrait};
 use cpal::{BufferSize, ErrorKind, FromSample, I24, SampleFormat, SizedSample, StreamConfig};
 
@@ -174,23 +176,42 @@ impl SystemHost {
             }
             (default.config(), default.sample_format())
         };
+        let config = StreamConfig {
+            buffer_size: buffer_size(device, &config, sample_format),
+            ..config
+        };
         let format = Format {
             sample_rate: config.sample_rate,
             channels: config.channels,
         };
 
-        let (callback, pipe) = Pipe::new(format, controls, request.exact);
-        let on_error = move |error: cpal::Error| {
-            if is_fatal(error.kind()) {
-                on_failure(Error::Output(error));
-            }
+        // Shared so that a retry can hand the same report to a second stream.
+        let on_failure = Arc::new(Mutex::new(on_failure));
+        let open = |config: StreamConfig| -> Result<(Box<dyn crate::output::Stream>, Pipe)> {
+            let (callback, pipe) = Pipe::new(format, controls.clone(), request.exact);
+            let on_failure = Arc::clone(&on_failure);
+            let on_error = move |error: cpal::Error| {
+                if is_fatal(error.kind()) {
+                    let report = on_failure.lock().unwrap_or_else(PoisonError::into_inner);
+                    report(Error::Output(error));
+                }
+            };
+            let stream: Box<dyn crate::output::Stream> = match sample_format {
+                SampleFormat::F32 => Box::new(build::<f32>(device, config, callback, on_error)?),
+                SampleFormat::I32 => Box::new(build::<i32>(device, config, callback, on_error)?),
+                SampleFormat::I24 => Box::new(build::<I24>(device, config, callback, on_error)?),
+                SampleFormat::I16 => Box::new(build::<i16>(device, config, callback, on_error)?),
+                _ => return Err(Error::NoSampleFormat),
+            };
+            Ok((stream, pipe))
         };
-        let stream: Box<dyn crate::output::Stream> = match sample_format {
-            SampleFormat::F32 => Box::new(build::<f32>(device, config, callback, on_error)?),
-            SampleFormat::I32 => Box::new(build::<i32>(device, config, callback, on_error)?),
-            SampleFormat::I24 => Box::new(build::<I24>(device, config, callback, on_error)?),
-            SampleFormat::I16 => Box::new(build::<i16>(device, config, callback, on_error)?),
-            _ => return Err(Error::NoSampleFormat),
+        // A device that turns down the larger buffer still plays, with the host's default.
+        let (stream, pipe) = match open(config) {
+            Err(Error::Output(_)) if config.buffer_size != BufferSize::Default => open(StreamConfig {
+                buffer_size: BufferSize::Default,
+                ..config
+            })?,
+            opened => opened?,
         };
 
         let info = self.describe(request, sample_format, format)?;
@@ -240,6 +261,49 @@ fn stream_config(source: Format) -> StreamConfig {
         sample_rate: source.sample_rate,
         buffer_size: BufferSize::Default,
     }
+}
+
+/// How long each ALSA period should last on Linux. cpal's default there is two periods of
+/// whatever PipeWire picks, often 512 frames: about 23 ms of audio in all, so a scheduling hiccup
+/// (a scroll, a compile) empties it and pops, and a PipeWire graph cycle longer than the buffer
+/// plays the song slowed down. Two ~40 ms periods ride those out, at the cost of pause, volume
+/// and seek taking effect up to ~90 ms later.
+#[cfg(target_os = "linux")]
+const PERIOD_SECONDS: f64 = 0.04;
+
+/// The buffer to ask for: ~40 ms periods on Linux, kept inside what the device says it
+/// supports, and the host's own default elsewhere or when the device gives no range.
+fn buffer_size(device: &cpal::Device, config: &StreamConfig, format: SampleFormat) -> BufferSize {
+    #[cfg(target_os = "linux")]
+    {
+        let rate = config.sample_rate;
+        let wanted = period_frames(rate);
+        let range = device.supported_output_configs().ok().and_then(|mut ranges| {
+            ranges.find_map(|range| {
+                let matches = range.channels() == config.channels
+                    && range.sample_format() == format
+                    && (range.min_sample_rate()..=range.max_sample_rate()).contains(&rate);
+                match (matches, *range.buffer_size()) {
+                    (true, cpal::SupportedBufferSize::Range { min, max }) if min <= max => {
+                        Some((min, max))
+                    }
+                    _ => None,
+                }
+            })
+        });
+        if let Some((min, max)) = range {
+            return BufferSize::Fixed(wanted.clamp(min, max));
+        }
+    }
+    let _ = (device, config, format);
+    BufferSize::Default
+}
+
+/// Frames in one ~[`PERIOD_SECONDS`] period at `rate`, rounded up to a power of two as audio
+/// servers prefer: 2048 at 44.1 and 48 kHz, 4096 at 96 kHz.
+#[cfg(target_os = "linux")]
+fn period_frames(rate: u32) -> u32 {
+    ((f64::from(rate) * PERIOD_SECONDS).ceil() as u32).max(1).next_power_of_two()
 }
 
 fn offers(device: &cpal::Device) -> Result<Vec<Offer>> {
@@ -507,6 +571,16 @@ mod tests {
         assert!(!is_fatal(ErrorKind::DeviceChanged));
         assert!(is_fatal(ErrorKind::DeviceNotAvailable));
         assert!(is_fatal(ErrorKind::StreamInvalidated));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_periods_last_about_forty_milliseconds() {
+        assert_eq!(period_frames(44_100), 2048);
+        assert_eq!(period_frames(48_000), 2048);
+        assert_eq!(period_frames(96_000), 4096);
+        assert_eq!(period_frames(192_000), 8192);
+        assert_eq!(period_frames(22_050), 1024);
     }
 
     #[test]
